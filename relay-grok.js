@@ -2,23 +2,48 @@
   if (globalThis.__aiUsageGrokRelayInstalled) return;
   globalThis.__aiUsageGrokRelayInstalled = true;
 
-  // grok.com「使用量」面板读数。
+  // grok.com「设置 → 使用量」面板读数。
   //
-  // 2026-11-13 新版实测（设置 → 使用量）：
+  // 真实面板长这样（2026-11-13 实测）：
   //   每周 Premium 限额
   //   100% 已使用                    重置2026年11月13日 19:48
   //   Grok Bot 91% · 聊天 9%
   //   额外使用积分 / 余额: US$0.00
-  // 主百分比已经不是 <number-flow-react aria-label>，而是普通文本「100% 已使用」；
-  // 另外「Grok Bot」在侧边栏机器人分组里也有，明细必须从限额标题之后开始截。
   //
-  // 抓取策略：百分比多路取（aria-label → 文本）、文案门槛放宽、解析不出来时
-  // 只在后台隐藏标签页里补点「使用量」菜单，并把现场写进 __grokDiag。
+  // 2026-11-13 晚修复：上一版把「页面里出现『使用量』字样」当作面板已渲染，
+  // 并从整页 innerText 抓第一个百分数当额度，于是在只有侧边栏菜单的页面上
+  // 写入 70% / label=「每周限额」/ reset,detail,credits 全空的假数据，还用
+  // Date.now() 伪装成刚读到，把真数据覆盖掉。现在改为：
+  //   1. 只认「每周 … 限额 / Weekly … Limit」这个面板标题；
+  //   2. 百分比只在标题之后的面板片段里取，优先「X% 已使用」；
+  //   3. 必须同时拿到「重置…」或分项明细，否则判为面板未就绪，不写缓存；
+  //   4. label 一律用页面上真实读到的标题，绝不用兜底字符串。
+  // background.js / providers/grok.js 里有一份同样的完整性判据，三处必须同步。
 
   const DIAG_KEY = '__grokDiag';
-  const PANEL_RE = /已使用|限额|使用量|Premium|Usage|额度/i;
+  // 扩展 Reload 后，已打开页面里的这份旧 content script 会失去扩展上下文。
+  // 检测到就停掉被动缓存定时器，彻底不再碰任何 chrome.* API —— 这正是
+  // Chrome 错误列表里「Uncaught Error: Extension context invalidated」的来源。
+  let contextDead = false;
+  function contextAlive() {
+    if (contextDead) return false;
+    try { void chrome.runtime.id; return true; }
+    catch { contextDead = true; return false; }
+  }
+  const PANEL_TITLE_RE = /(?:每周\s*(?:Premium\s*)?限额|Weekly\s*(?:Premium\s*)?Limit)/i;
+  // 只用于决定「要不要留一份诊断快照」，绝不用于判定面板已就绪。
+  const CONTEXT_RE = /已使用|限额|使用量|Premium|Usage|额度/i;
   let lastDiagAt = 0;
   let lastMenuClick = 0;
+
+  // 完整的面板读数必须有真实标题 + 至少一个面板级证据（重置时间或分项明细）。
+  // 只有 pct 和兜底 label 的一律判为假数据。
+  function trustworthy(data) {
+    const w = data && data.weekly;
+    if (!w || typeof w.pct !== 'number' || !Number.isFinite(w.pct) || w.pct < 0 || w.pct > 100) return false;
+    if (!PANEL_TITLE_RE.test(String(w.label || ''))) return false;
+    return !!(String(w.reset || '').trim() || String(w.detail || '').trim());
+  }
 
   function pctOf(label) {
     const m = String(label == null ? '' : label).trim().match(/^([\d.]+)\s*%$/);
@@ -84,55 +109,67 @@
     return out.join(' · ');
   }
 
+  // 只取面板标题之后、到「额外 / Manage / …」为止的片段。
+  // 整页 innerText 里有侧边栏、聊天记录等大量无关百分比，绝不能拿来兜底。
+  function panelSegment(text, titleIndex) {
+    const tail = text.slice(titleIndex);
+    let end = tail.length;
+    for (const marker of ['额外', 'Manage', '管理积分', '自动充值']) {
+      const i = tail.indexOf(marker);
+      if (i > 0 && i < end) end = i;
+    }
+    return tail.slice(0, Math.min(end, 900));
+  }
+
   function parseUsage() {
     const text = document.body ? document.body.innerText : '';
-    if (!text || !PANEL_RE.test(text)) return null;
+    if (!text) return null;
 
-    // 面板特征必须同时成立：有「每周…限额」标题 + 有重置日期。
-    // 否则聊天页里一句「您已达到每周限额」加任意 % 就会被当成周额度写进缓存。
-    const labelCandidates = text.match(/每周[^\n]{0,20}限额/g) || [];
-    const resetMatch = text.match(/重置\s*([0-9]{4}年[0-9]{1,2}月[0-9]{1,2}日[^\n]*)/)
-      || text.match(/重置\s*([0-9]{1,2}月[0-9]{1,2}日[^\n]*)/)
-      || text.match(/(?:Resets?|Next reset)\s*[:：]?\s*([^\n]{4,40})/i);
-    if (!labelCandidates.length || !resetMatch) return null;
+    const titleMatch = PANEL_TITLE_RE.exec(text);
+    if (!titleMatch) return null;               // 面板没渲染出来，就不猜
+    const label = titleMatch[0].trim();         // 真实标题，不用兜底字符串
+    const segment = panelSegment(text, titleMatch.index);
 
-    // 主百分比优先取「100% 已使用」这种带上下文的，其次旧版 aria-label，最后才兜底。
-    const usedMatch = text.match(/([\d.]+)\s*%\s*(?:已使用|used)/i)
-      || text.match(/(?:已使用|used)\s*:?\s*([\d.]+)\s*%/i);
-    const dom = domPercents();
-    const fromText = textPercents(text);
-    const pct = usedMatch ? Number(usedMatch[1]) : (dom.length ? dom[0] : (fromText.length ? fromText[0] : null));
-    if (pct == null || !Number.isFinite(pct)) return null;
+    let pct = null;
+    const used = segment.match(/([\d.]+)\s*%\s*已使用/);
+    if (used) pct = Number(used[1]);
+    if (pct == null) {
+      const dom = domPercents();
+      if (dom.length) pct = dom[0];
+    }
+    if (pct == null) {
+      const inPanel = textPercents(segment);
+      if (inPanel.length) pct = inPanel[0];
+    }
+    if (pct == null || !Number.isFinite(pct) || pct < 0 || pct > 100) return null;
 
-    // 提示语里也有「每周限额」（"您已达到每周限额"），取最后一个候选才是面板标题。
-    const label = labelCandidates[labelCandidates.length - 1].trim();
+    const resetMatch = segment.match(/重置\s*([0-9]{4}年[0-9]{1,2}月[0-9]{1,2}日[^\n]*)/)
+      || segment.match(/重置\s*([0-9]{1,2}月[0-9]{1,2}日[^\n]*)/)
+      || segment.match(/(?:Resets?|Next reset)\s*[:：]?\s*([^\n]{4,40})/i);
+    const reset = resetMatch ? resetMatch[1].trim() : '';
 
     let detail = '';
-    // 「Grok Bot」也出现在侧边栏机器人分组，从限额标题之后开始找才不会串台。
-    const labelAt = text.lastIndexOf(label);
-    const startAt = text.indexOf('Grok Bot', labelAt >= 0 ? labelAt : 0);
+    const startAt = segment.indexOf('Grok Bot');
     if (startAt >= 0) {
-      let endAt = -1;
-      for (const marker of ['额外', 'Manage', '管理积分', '自动充值']) {
-        const i = text.indexOf(marker, startAt);
-        if (i > startAt) { endAt = i; break; }
-      }
-      if (endAt < 0) endAt = startAt + 90;
-      const seg = text.slice(startAt, Math.min(endAt, startAt + 160));
-      const parts = seg.split('\n').map((s) => s.trim()).filter(Boolean);
+      const parts = segment.slice(startAt, Math.min(startAt + 200, segment.length))
+        .split('\n').map((s) => s.trim()).filter(Boolean);
       detail = joinPairs(parts);
     }
 
-    return {
+    // 既没有重置时间也没有分项明细 = 只看到了菜单文字，不是真面板。
+    if (!reset && !detail) return null;
+
+    const data = {
       weekly: {
         pct: Math.round(pct * 10) / 10,
-        reset: resetMatch ? resetMatch[1].trim() : '',
+        reset,
         detail,
         label,
         credits: creditsLabel()
       },
       fetchedAt: Date.now()
     };
+    return trustworthy(data) ? data : null;
   }
 
   // 新版面板可能要点击「设置 → 使用量」才渲染。只在后台隐藏标签页里补点，
@@ -153,41 +190,59 @@
   }
 
   // ===== 现场诊断：解析不出来时留一份只读快照 =====
-  // 诊断只记录结构信息，绝不落盘页面文本 / 标题 / 会话 id。
   function probe() {
     const text = document.body ? document.body.innerText : '';
-    const ariaLabels = Array.from(document.querySelectorAll('[aria-label]'))
-      .map((n) => String(n.getAttribute('aria-label') || '').trim())
-      .filter((s) => /^[\d.]+\s*%$/.test(s)).slice(0, 10);
+    const snap = (n, len) => String(n.outerHTML || '').slice(0, len);
+    const flows = Array.from(document.querySelectorAll('number-flow-react'))
+      .slice(0, 12).map((n) => snap(n, 400));
+    const ariaPct = Array.from(document.querySelectorAll('[aria-label]'))
+      .filter((n) => /%/.test(n.getAttribute('aria-label') || ''))
+      .slice(0, 15).map((n) => snap(n, 300));
+    const leafPct = Array.from(document.querySelectorAll('*'))
+      .filter((n) => n.children.length === 0 && /^\s*[\d.]+\s*%\s*$/.test(n.textContent || ''))
+      .slice(0, 15).map((n) => snap(n, 300));
     const customTags = Array.from(new Set(Array.from(document.querySelectorAll('*'))
       .map((n) => String(n.tagName || '').toLowerCase())
       .filter((t) => t.includes('-')))).slice(0, 40);
+    // 只留与用量面板相关的行：整页 innerText 会带出聊天标题等私人内容，不落盘。
+    const relevant = text.split('\n').map((s) => s.trim()).filter(Boolean)
+      .filter((s) => /%|限额|使用量|已使用|重置|Premium|Usage|额度|Grok Bot|余额|积分|Manage|充值/i.test(s));
     return {
-      origin: String(location.origin),
-      path: String(location.pathname),
+      url: String(location.href),
+      title: document.title,
       at: Date.now(),
-      panelMatch: PANEL_RE.test(text),
-      hasLabel: (text.match(/每周[^\n]{0,20}限额/g) || []).length > 0,
-      hasReset: /重置\s*[0-9]{4}年[0-9]{1,2}月[0-9]{1,2}日/.test(text)
-        || /重置\s*[0-9]{1,2}月[0-9]{1,2}日/.test(text)
-        || /(?:Resets?|Next reset)\s*[:：]?/i.test(text),
-      flowCount: document.querySelectorAll('number-flow-react').length,
-      ariaLabels,
-      domPcts: domPercents().slice(0, 10),
-      textPcts: textPercents(text).slice(0, 10),
-      customTags
+      text: relevant.slice(0, 60).join(' | ').slice(0, 2000),
+      flows, ariaPct, leafPct, customTags
     };
   }
 
+  // chrome.storage.local.set 在 MV3 里返回 Promise。扩展 Reload 之后，旧页面里
+  // 残留的 content script 再调它会 reject「Extension context invalidated」，
+  // 未处理的 rejection 会被 Chrome 记进扩展的「错误」列表。统一包一层。
+  function setStorage(obj) {
+    try {
+      const r = chrome.storage.local.set(obj);
+      if (r && typeof r.catch === 'function') r.catch(() => {});
+    } catch { /* 上下文失效时静默忽略 */ }
+  }
+
   function saveDiag(reason, extra) {
-    // 只在后台隐藏标签页里留诊断，绝不在用户可见的标签页落盘任何东西。
-    if (document.visibilityState !== 'hidden') return;
     const now = Date.now();
     if (now - lastDiagAt < 4000) return;
+    const text = document.body ? document.body.innerText : '';
+    if (!CONTEXT_RE.test(text + ' ' + String(location.href))) return;
     lastDiagAt = now;
     try {
-      chrome.storage.local.set({ [DIAG_KEY]: Object.assign({ reason }, probe(), extra || {}) });
-    } catch { /* storage 不可用时不影响读数 */ }
+      setStorage({
+        [DIAG_KEY]: Object.assign({
+          reason,
+          // panelMatch 现在表示「找到了真正的面板标题」，不再是宽松的菜单文字匹配
+          panelMatch: PANEL_TITLE_RE.test(text),
+          domPcts: domPercents().slice(0, 10),
+          textPcts: textPercents(text).slice(0, 10)
+        }, probe(), extra || {})
+      });
+    } catch { /* 页面结构异常时不影响读数 */ }
   }
 
   let lastSave = 0;
@@ -200,42 +255,65 @@
   }
 
   function saveCache(data) {
+    if (!trustworthy(data)) {
+      saveDiag('untrustworthy', { weekly: data && data.weekly });
+      return;
+    }
     if (Date.now() - lastSave < 5000) return;
     lastSave = Date.now();
-    chrome.storage.local.get('usageCache', (prev) => {
-      const cache = (prev && prev.usageCache) || {};
-      const old = cache.grok;
-      if (old && old.fetchedAt && Date.now() - old.fetchedAt < 60000) return;
-      cache.grok = data;
-      chrome.storage.local.set({ usageCache: cache });
-    });
+    try {
+      chrome.storage.local.get('usageCache', (prev) => {
+        try {
+          const cache = (prev && prev.usageCache) || {};
+          const old = cache.grok;
+          // 旧缓存若是假数据，立刻允许覆盖；真数据 60 秒内不重复写。
+          if (old && trustworthy(old) && old.fetchedAt && Date.now() - old.fetchedAt < 60000) return;
+          cache.grok = data;
+          setStorage({ usageCache: cache });
+        } catch { /* 上下文失效时静默忽略 */ }
+      });
+    } catch { /* 上下文失效时静默忽略 */ }
   }
 
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (!message) return;
     if (message.type === 'AI_USAGE_READ') {
-      const data = parseUsage();
-      if (!data) {
-        const clicked = tryOpenUsagePanel();
-        saveDiag(clicked ? 'parse_null_clicked_usage' : 'parse_null', { clicked });
+      try {
+        const data = parseUsage();
+        if (!data) {
+          const clicked = tryOpenUsagePanel();
+          const text = document.body ? document.body.innerText : '';
+          saveDiag(PANEL_TITLE_RE.test(text) ? 'panel_title_but_incomplete' : 'no_panel_title', { clicked });
+        }
+        const ok = data && stableEnough(data.weekly.pct);
+        if (ok) saveCache(data);
+        else if (data) saveDiag('unstable', { pct: data.weekly.pct });
+        sendResponse({ ok: true, data: ok ? data : null });
+      } catch (error) {
+        try { sendResponse({ ok: false, error: String(error) }); } catch { /* 上下文已失效 */ }
       }
-      const ok = data && stableEnough(data.weekly.pct);
-      if (ok) saveCache(data);
-      else if (data) saveDiag('unstable', { pct: data.weekly.pct });
-      sendResponse({ ok: true, data: ok ? data : null });
       return true;
     }
     if (message.type !== 'AI_USAGE_GROK') return;
-    if (sender?.id !== chrome.runtime.id) return;
-    sendResponse({ ok: false, error: 'grok 已改用页面读数' });
+    let sameExt = false;
+    try { sameExt = sender?.id === chrome.runtime.id; } catch { return; }
+    if (!sameExt) return;
+    try { sendResponse({ ok: false, error: 'grok 已改用页面读数' }); } catch { /* 上下文已失效 */ }
     return true;
   });
 
-  // 被动缓存：只要面板出现（用户自己打开也行）就记录，绝不由这里打开标签页
-  setInterval(() => {
-    const data = parseUsage();
-    if (!data) { saveDiag('passive_parse_null'); return; }
-    if (!stableEnough(data.weekly.pct)) return;
-    saveCache(data);
+  // 被动缓存：只要面板出现（用户自己打开也行）就记录，绝不由这里打开标签页。
+  // 上下文一旦失效就 clearInterval 自停，旧脚本不会再每 3 秒空转一次。
+  const passiveTimer = setInterval(() => {
+    if (!contextAlive()) {
+      try { clearInterval(passiveTimer); } catch { /* 定时器已不存在 */ }
+      return;
+    }
+    try {
+      const data = parseUsage();
+      if (!data) { saveDiag('passive_parse_null'); return; }
+      if (!stableEnough(data.weekly.pct)) return;
+      saveCache(data);
+    } catch { /* 上下文失效时静默忽略 */ }
   }, 3000);
 })();

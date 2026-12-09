@@ -101,13 +101,54 @@ function enqueue(task) {
   return run;
 }
 
+// Grok 面板完整性判据。与 relay-grok.js / providers/grok.js 保持一致：
+// 必须有真实的「每周 … 限额 / Weekly … Limit」标题，且带有「重置…」或分项
+// 明细。只有 pct + 兜底 label 的，是「页面只渲染了侧边栏菜单」时抓到的假百分比。
+function isTrustworthyGrokData(data) {
+  const w = data && data.weekly;
+  if (!w || typeof w.pct !== 'number' || !Number.isFinite(w.pct) || w.pct < 0 || w.pct > 100) return false;
+  if (!/(?:每周\s*(?:Premium\s*)?限额|Weekly\s*(?:Premium\s*)?Limit)/i.test(String(w.label || ''))) return false;
+  return !!(String(w.reset || '').trim() || String(w.detail || '').trim());
+}
+
+// Gemini 读数完整性判据。与 relay-gemini.js / providers/gemini.js 保持一致：
+// 至少一条读数必须有来源标记（从进度条 DOM 或明确的「已使用 X%」文本读出）、
+// 合法百分比和重置时间。旧版留下的 7% / 14% 没有 source，一律判为无效。
+function isTrustworthyGeminiData(data) {
+  if (!data || !data.fetchedAt) return false;
+  const ok = (m) => m
+    && typeof m.source === 'string' && m.source.length > 0
+    && typeof m.pct === 'number' && Number.isFinite(m.pct) && m.pct >= 0 && m.pct <= 100
+    && String(m.reset || '').trim().length > 0;
+  // 两张卡片都要完整；残缺读数（如 current=100% / weekly 全空）不允许写入或覆盖缓存。
+  return ok(data.current) && ok(data.weekly);
+}
+
+// Muse 读数完整性判据。与 relay-muse.js / providers/muse.js 保持一致：
+// 0–100 的百分比 + 重置时间文字。
+function isTrustworthyMuseData(data) {
+  const w = data && data.weekly;
+  if (!w || typeof w.pct !== 'number' || !Number.isFinite(w.pct) || w.pct < 0 || w.pct > 100) return false;
+  // 2026-11-25：重置时间必须是「11月30日」或「Nov 30 …」这种短格式，聊天句子一律不收。
+  return /^(?:\d{1,2}\s*月\s*\d{1,2}\s*日|[A-Z][a-z]{2,8}\.?\s+\d{1,2})(?:[^，,。」\"\n]{0,24})$/.test(String(w.reset || '').trim());
+}
+
+function isTrustedUsage(target, data) {
+  if (!data) return false;
+  if (target === 'grok') return isTrustworthyGrokData(data);
+  if (target === 'gemini') return isTrustworthyGeminiData(data);
+  if (target === 'muse') return isTrustworthyMuseData(data);
+  return true;
+}
+
 // ===== 用量页读取（仅按需）=====
 // Gemini / Grok 没有可用的公开 JSON 用量接口（batchexecute 空返回 / gRPC-web protobuf），
 // 只能打开用量页读渲染结果。开页会在标签栏里闪现，所以：
 //   - 后台定时刷新（headlessRefresh）完全不调用这里，浏览器启动时零弹窗
 //   - 只在「打开面板且缓存过期」时，由 provider 发 AI_USAGE_SCRAPE 触发一次
 const USAGE_PAGES = {
-  gemini: { urls: ['https://gemini.google.com/usage'], active: false, settleMs: 1500, timeoutMs: 30000 },
+  // 用量页是异步渲染的，1.5 秒经常还没画出进度条，给足 2.5 秒 + 40 秒轮询。
+  gemini: { urls: ['https://gemini.google.com/usage'], active: false, settleMs: 2500, timeoutMs: 40000 },
   // 2026-11-13：Grok 把用量挪进设置分区（?referrer=x&_s=usage），
   // 旧地址 ?usage=&_s=usage 已不稳定。依次试三个入口，命中即返回；
   // 全部用不可见标签页，抓完立刻关掉，不抢焦点。
@@ -118,7 +159,10 @@ const USAGE_PAGES = {
       'https://grok.com/?usage='
     ],
     active: false, settleMs: 2500, perUrlMs: 20000, timeoutMs: 60000
-  }
+  },
+  // 2026-11-24：Muse 用量在「设置 → 通用 → 使用情况」。和 Grok 一样用不可见
+  // 标签页打开订阅设置，读到即关；读不到 25 秒后也关。只有这一个入口。
+  muse: { urls: ['https://muse.ai/subscriptions'], active: false, settleMs: 2500, perUrlMs: 25000, timeoutMs: 25000 }
 };
 
 async function scrapeUsage(target) {
@@ -141,23 +185,21 @@ async function scrapeUsage(target) {
       while (Date.now() < until) {
         try {
           polls += 1;
-          let readTimer;
-          const res = await Promise.race([
-            chrome.tabs.sendMessage(tab.id, { type: 'AI_USAGE_READ' }),
-            new Promise((_, reject) => {
-              readTimer = setTimeout(() => reject(new Error('read timeout')), 3000);
-            })
-          ]).finally(() => clearTimeout(readTimer));
-          lastRes = res ? { ok: !!res.ok, hasData: !!(res.data) } : null;
-          if (res && res.ok && res.data) {
+          const res = await chrome.tabs.sendMessage(tab.id, { type: 'AI_USAGE_READ' });
+          lastRes = res ? {
+            ok: !!res.ok,
+            hasData: !!(res.data),
+            trusted: isTrustedUsage(target, res.data)
+          } : null;
+          // 旧版 relay 可能还在返回无来源/假数据，这里再挡一道，继续等真面板渲染。
+          if (res && res.ok && res.data && isTrustedUsage(target, res.data)) {
             const { usageCache = {} } = await chrome.storage.local.get('usageCache');
             usageCache[target] = res.data;
             await chrome.storage.local.set({ usageCache });
-            if (target === 'grok') {
+            if (target === 'grok' || target === 'muse') {
               try {
                 await chrome.storage.local.set({
-                  __grokScrapeDiag: { at: Date.now(), ok: true, url,
-                    pct: res.data?.weekly?.pct, reset: res.data?.weekly?.reset }
+                  [`__${target}ScrapeDiag`]: { at: Date.now(), ok: true, url, data: res.data }
                 });
               } catch { /* 诊断写失败不影响主流程 */ }
             }
@@ -173,28 +215,19 @@ async function scrapeUsage(target) {
       }
     }
   }
-  if (target === 'grok') {
+  if (target === 'grok' || target === 'muse') {
     try {
       await chrome.storage.local.set({
-        __grokScrapeDiag: { at: Date.now(), ok: false, urls, attempts, timeoutMs: cfg.timeoutMs }
+        [`__${target}ScrapeDiag`]: { at: Date.now(), ok: false, urls, attempts, timeoutMs: cfg.timeoutMs }
       });
     } catch { /* 诊断写失败不影响主流程 */ }
   }
   return null;
 }
 
-// 抓取串行化：gemini / grok 对 usageCache 做 read-modify-write，并发时
-// 后写入的一方会抹掉另一方刚抓到的数据。
-let scrapeQueue = Promise.resolve();
-function enqueueScrape(target) {
-  const run = scrapeQueue.then(() => scrapeUsage(target));
-  scrapeQueue = run.catch(() => { /* 下一个照常执行 */ });
-  return run;
-}
-
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.type === 'AI_USAGE_SCRAPE') {
-    enqueueScrape(message.target)
+    scrapeUsage(message.target)
       .then((data) => sendResponse({ ok: true, data }))
       .catch((error) => sendResponse({ ok: false, error: String(error) }));
     return true;
@@ -222,7 +255,10 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
 });
 
 // ===== 临时抓取代码已移除 =====
-chrome.storage.local.remove(['__netLog', '__probe', '__snap', '__grokBootDiag']);
+try {
+  const r = chrome.storage.local.remove(['__netLog', '__probe', '__snap']);
+  if (r && typeof r.catch === 'function') r.catch(() => {});
+} catch { /* 忽略存储清理失败，不影响主流程 */ }
 
 // ===== 后台定时刷新 =====
 // service worker 没有 DOM，所以只调用各服务商的 fetchData()（纯取数），
@@ -246,7 +282,7 @@ async function headlessRefresh() {
       if (typeof provider.fetchData !== 'function') continue;
       // 方案 A：Gemini / Grok 只能靠打开网页读渲染结果，后台开页会在标签栏闪一下。
       // 所以后台定时刷新完全不碰它们，改由「打开面板时按需抓取」。
-      if (provider.id === 'gemini' || provider.id === 'grok') continue;
+      if (provider.id === 'gemini' || provider.id === 'grok' || provider.id === 'muse') continue;
       try {
         const data = await provider.fetchData();
         if (data) collected[provider.id] = { data, fetchedAt: Date.now() };
@@ -262,11 +298,7 @@ async function headlessRefresh() {
 }
 
 function ensureAlarm() {
-  // SW 每次被事件唤醒都会重跑顶层；无脑 create 会把 delayInMinutes:1
-  // 反复重置，15 分钟的定时刷新会被饿死。先查再建。
-  chrome.alarms.get(ALARM_NAME, (alarm) => {
-    if (!alarm) chrome.alarms.create(ALARM_NAME, { periodInMinutes: REFRESH_MINUTES, delayInMinutes: 1 });
-  });
+  chrome.alarms.create(ALARM_NAME, { periodInMinutes: REFRESH_MINUTES, delayInMinutes: 1 });
 }
 
 chrome.runtime.onInstalled.addListener(() => {
@@ -284,4 +316,35 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 });
 
 ensureAlarm();
+
+// 2026-11-13 晚：service worker 每次启动自检 + 清掉历史无效读数。
+// 旧版 Grok relay 写过「70% / 每周限额 / reset 空」；旧版 Gemini relay 写过
+// 没有来源标记的 7% / 14%。不清掉的话即使换了新解析，弹窗首屏仍会用缓存
+// 把旧数字画出来。boot 标记用来确认新代码真的被加载了（unpacked 扩展改文件
+// 后不 Reload 会一直跑缓存里的旧脚本）。
+(async () => {
+  try {
+    await chrome.storage.local.set({
+      __usageBootDiag: { at: Date.now(), tag: 'usage-fix-20261113-c' }
+    });
+    const { usageCache = {}, usageData = {} } = await chrome.storage.local.get(['usageCache', 'usageData']);
+    let changed = false;
+    for (const [id, valid] of [
+      ['grok', isTrustworthyGrokData],
+      ['gemini', isTrustworthyGeminiData]
+    ]) {
+      if (usageCache[id] && !valid(usageCache[id])) {
+        delete usageCache[id];
+        changed = true;
+      }
+      if (usageData[id] && !valid(usageData[id].data)) {
+        delete usageData[id];
+        changed = true;
+      }
+    }
+    if (changed) {
+      await chrome.storage.local.set({ usageCache, usageData, __usageCacheCleanup: { at: Date.now() } });
+    }
+  } catch { /* 诊断/清洗失败不影响主流程 */ }
+})();
 

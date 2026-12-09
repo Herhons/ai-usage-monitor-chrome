@@ -58,11 +58,26 @@ function providerBody(p) {
   return document.getElementById(`card-${p.id}-body`);
 }
 
-// 把数据画进卡片。data 为 null 时给出占位/提示。
+function hhmm(ts) {
+  return new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+}
+
+// 一行把「绝对时间 + 距今多久」说完。provider 不再自己输出「X 分钟前读取」，
+// 免得同一张卡片出现两行含义重复、还容易互相矛盾的时间。
 function stampHtml(meta) {
   if (!meta || !meta.fetchedAt) return '';
-  const t = new Date(meta.fetchedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-  return `<div class="hint">更新于 ${t}</div>`;
+  const minutes = Math.max(0, Math.round((Date.now() - meta.fetchedAt) / 60000));
+  const ago = minutes <= 0 ? '刚刚' : minutes < 60 ? `${minutes} 分钟前` : `${Math.round(minutes / 60)} 小时前`;
+  return `<div class="hint">更新于 ${hhmm(meta.fetchedAt)} · ${ago}</div>`;
+}
+
+const NO_DATA_HINT = {
+  grok: '<div class="hint">未读到有效用量数据。请在 grok.com 打开「设置 → 使用量」，数值会自动记录。</div>',
+  gemini: '<div class="hint">未读到有效用量数据。请打开 gemini.google.com/usage 用量限额页，数值会自动记录。</div>',
+  muse: '<div class="hint">未读到 Muse 用量。扩展会自动在后台打开 muse.ai 读取（需已登录）；若一直没有数，点卡片的「打开」手动进一次设置 → 通用 → 使用情况。</div>'
+};
+function noDataHtml(id) {
+  return NO_DATA_HINT[id] || notAvailableHtml('暂不可用');
 }
 
 function paintProvider(p, data, error, meta) {
@@ -73,28 +88,33 @@ function paintProvider(p, data, error, meta) {
     return false;
   }
   if (!data) {
-    body.innerHTML = p.id === 'grok'
-      ? '<div class="hint">尚未读取。打开 Grok → 左下角头像 → 设置 → 使用量，数值会自动记录。</div>'
-      : notAvailableHtml('暂不可用');
+    body.innerHTML = noDataHtml(p.id);
     return false;
   }
   const html = typeof p.renderHtml === 'function' ? p.renderHtml(data) : '';
   if (!html) {
-    body.innerHTML = notAvailableHtml('暂不可用');
+    // grok / gemini 适配器会拒绝来源不明的读数，这时明确告诉用户去哪儿开面板，
+    // 而不是显示一个看似正常的百分比或干巴巴的「暂不可用」。
+    body.innerHTML = noDataHtml(p.id);
     return false;
   }
   body.innerHTML = html + stampHtml(meta);
   return true;
 }
 
-// 首屏：先用上一次存下来的数据秒开，不等网络
+// 首屏：先用上一次存下来的数据秒开，不等网络。
+// 返回缓存里最新的时间戳，让顶部状态一开始就有内容，而不是一直「尚未刷新」。
 async function paintFromCache(providers) {
   const stored = await chrome.storage.local.get(USAGE_DATA_KEY);
   const cache = stored[USAGE_DATA_KEY] || {};
+  let latest = 0;
   for (const p of providers) {
     const entry = cache[p.id];
-    if (entry && entry.data) paintProvider(p, entry.data, null, { fetchedAt: entry.fetchedAt });
+    if (!entry || !entry.data) continue;
+    paintProvider(p, entry.data, null, { fetchedAt: entry.fetchedAt });
+    if (entry.fetchedAt > latest) latest = entry.fetchedAt;
   }
+  return latest;
 }
 
 async function refreshOne(p, silent, collected) {
@@ -104,7 +124,7 @@ async function refreshOne(p, silent, collected) {
     if (typeof p.fetchData === 'function') {
       if (!silent) body.innerHTML = '<div class="loading">加载中…</div>';
       const data = await p.fetchData();
-      if (data) collected[p.id] = { data, fetchedAt: data.fetchedAt || Date.now() };
+      if (data) collected[p.id] = { data, fetchedAt: Date.now() };
       return paintProvider(p, data, null, data ? { fetchedAt: data.fetchedAt || Date.now() } : null);
     }
     // 尚未迁移到 fetchData/renderHtml 的服务商，沿用旧的 refresh
@@ -124,14 +144,15 @@ async function refreshOne(p, silent, collected) {
 async function refreshAll(silent = false) {
   if (refreshing) return;
   refreshing = true;
+  const button = $('refreshAll');
+  const spinning = !silent;
+  if (spinning) {
+    button.classList.add('spinning');
+    button.disabled = true;
+  }
   try {
     const prefs = await loadProviderPrefs();
     const providers = AIUsageProviders.enabledIds(prefs.enabled);
-    const button = $('refreshAll');
-    if (!silent && providers.length) {
-      button.classList.add('spinning');
-      button.disabled = true;
-    }
     const collected = {};
     const results = await Promise.all(providers.map((p) => refreshOne(p, silent, collected)));
     if (Object.keys(collected).length) {
@@ -140,14 +161,20 @@ async function refreshAll(silent = false) {
       Object.assign(cache, collected);
       await chrome.storage.local.set({ [USAGE_DATA_KEY]: cache });
     }
+    const label = $('updatedAt');
     if (results.includes(true)) {
-      $('updatedAt').textContent = `更新于 ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
+      label.textContent = `更新于 ${hhmm(Date.now())}`;
+    } else if (!/^缓存于|^更新于/.test(label.textContent)) {
+      label.textContent = '刷新未完成';
+    } else if (!/刷新未完成/.test(label.textContent)) {
+      label.textContent += ' · 刷新未完成';
     }
-    if (!silent) {
+  } finally {
+    // 放在 finally：任何一步抛错也要把按钮恢复，不能留下一个永远转圈的刷新键。
+    if (spinning) {
       button.classList.remove('spinning');
       button.disabled = false;
     }
-  } finally {
     refreshing = false;
   }
 }
@@ -159,23 +186,38 @@ async function render() {
   $('emptyState').hidden = providers.length > 0;
   document.body.classList.toggle('empty-popup', providers.length === 0);
   if (providers.length) {
-    await paintFromCache(providers);   // 先用上次的数据秒开
-    await refreshAll(true);            // 再取最新
+    const latest = await paintFromCache(providers);   // 先用上次的数据秒开
+    if (latest) $('updatedAt').textContent = `缓存于 ${hhmm(latest)}`;
+    await refreshAll(true);                          // 再取最新
   }
 }
 
 $('settings').addEventListener('click', () => chrome.runtime.openOptionsPage());
-$('refreshAll').addEventListener('click', () => refreshAll(true));
+// 手动刷新必须是非静默的：按钮要转圈、要禁用，顶层状态要如实反映结果。
+$('refreshAll').addEventListener('click', () => { safeRefreshAll(false); });
 $('emptySettings')?.addEventListener('click', () => chrome.runtime.openOptionsPage());
 // Cards render dynamically after load — delegate the Open buttons
 document.querySelector('.shell').addEventListener('click', (event) => {
   const open = event.target.closest('[data-open]');
-  if (open) chrome.tabs.create({ url: open.dataset.open });
+  if (!open) return;
+  try {
+    const p = chrome.tabs.create({ url: open.dataset.open });
+    if (p && typeof p.catch === 'function') p.catch(() => {});
+  } catch { /* 上下文失效时静默忽略 */ }
 });
 
-render();
-setInterval(() => { if (!document.hidden) refreshAll(true); }, 60000);
-document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshAll(true); });
+// 所有刷新入口都吞掉 rejection：扩展 Reload 期间 storage/runtime 调用可能失效，
+// 未处理的 Promise rejection 会被 Chrome 记成扩展错误。
+function safeRefreshAll(silent) {
+  try {
+    const p = refreshAll(silent);
+    if (p && typeof p.catch === 'function') p.catch(() => {});
+  } catch { /* 上下文失效时静默忽略 */ }
+}
+
+render().catch(() => {});
+setInterval(() => { if (!document.hidden) safeRefreshAll(true); }, 60000);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) safeRefreshAll(true); });
 
 async function fitWindowToContent() {
   const win = await chrome.windows.getCurrent();

@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "AI 用量配额监控",
   "version": "0.1.0",
-  "description": "个人使用的 AI 用量与额度监控：OpenCode、Claude、ChatGPT/Codex、Copilot、Gemini、Cursor、Perplexity、Mistral Le Chat、Grok。",
+  "description": "个人使用的 AI 用量与额度监控：OpenCode、Claude、ChatGPT/Codex、Copilot、Gemini、Cursor、Perplexity、Mistral Le Chat、Grok、Muse。",
   "minimum_chrome_version": "120",
   "permissions": ["storage", "cookies", "alarms"],
   "host_permissions": [
@@ -15,7 +15,8 @@
     "https://cursor.com/*",
     "https://www.perplexity.ai/*",
     "https://chat.mistral.ai/*",
-    "https://grok.com/*"
+    "https://grok.com/*",
+    "https://muse.ai/*"
   ],
   "action": {
     "default_title": "AI 用量监控",
@@ -76,6 +77,11 @@
     {
       "matches": ["https://grok.com/*"],
       "js": ["relay-grok.js"],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": ["https://muse.ai/*"],
+      "js": ["relay-muse.js"],
       "run_at": "document_idle"
     }
   ]
